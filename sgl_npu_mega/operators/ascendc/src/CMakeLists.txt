@@ -62,6 +62,7 @@ set(MK_CCE_COMMON_FLAGS
 )
 
 set(_ALL_OPERATOR_INCLUDES "")
+set(_MK_REGISTERED_SRCS "")
 add_library(mk_operators STATIC)
 
 function(mk_add_operator OP_NAME ARCH_KIND)
@@ -75,21 +76,73 @@ function(mk_add_operator OP_NAME ARCH_KIND)
         message(FATAL_ERROR "Unknown ARCH_KIND=${ARCH_KIND}, expected cube/vec/mix")
     endif()
 
-    set(OP_BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${OP_NAME}")
+    # Optional positional args: [SOURCE_DIR [KERNEL_SRC_NAME [EXTRA_COMPILE_FLAG]]]
+    set(source_dir "${OP_NAME}")
+    if(ARGC GREATER 2)
+        set(source_dir "${ARGV2}")
+    endif()
+    set(kernel_src_name "${OP_NAME}")
+    if(ARGC GREATER 3)
+        set(kernel_src_name "${ARGV3}")
+    endif()
+    set(OP_EXTRA_FLAGS "")
+    if(ARGC GREATER 4)
+        set(OP_EXTRA_FLAGS "${ARGV4}")
+    endif()
+    list(APPEND _MK_ENABLED_KERNELS "${OP_NAME}")
+    set(_MK_ENABLED_KERNELS "${_MK_ENABLED_KERNELS}" PARENT_SCOPE)
+    set(OP_BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/${source_dir}")
     set(OP_REGISTER_DIR "${OP_BASE_DIR}/register")
     set(OP_HOST_DIR "${OP_REGISTER_DIR}/op_host")
     set(OP_KERNEL_DIR "${OP_REGISTER_DIR}/op_kernel")
 
     file(GLOB TILING_SRCS CONFIGURE_DEPENDS "${OP_HOST_DIR}/*tiling*.cpp")
-    target_sources(mk_operators PRIVATE "${OP_REGISTER_DIR}/register_${OP_NAME}.cpp" ${TILING_SRCS})
+    set(OP_REGISTER_SRC "${OP_REGISTER_DIR}/register_${OP_NAME}.cpp")
+    if(NOT EXISTS "${OP_REGISTER_SRC}")
+        set(OP_REGISTER_SRC "${OP_REGISTER_DIR}/register_${source_dir}.cpp")
+    endif()
+    if(EXISTS "${OP_REGISTER_SRC}")
+        list(FIND _MK_REGISTERED_SRCS "${OP_REGISTER_SRC}" _REG_IDX)
+        if(_REG_IDX EQUAL -1)
+            target_sources(mk_operators PRIVATE "${OP_REGISTER_SRC}")
+            list(APPEND _MK_REGISTERED_SRCS "${OP_REGISTER_SRC}")
+            set(_MK_REGISTERED_SRCS "${_MK_REGISTERED_SRCS}" PARENT_SCOPE)
+        endif()
+    else()
+        message(FATAL_ERROR "Missing operator registration source under ${OP_REGISTER_DIR} for ${OP_NAME}")
+    endif()
+    if(TILING_SRCS)
+        target_sources(mk_operators PRIVATE ${TILING_SRCS})
+    endif()
 
     list(APPEND _ALL_OPERATOR_INCLUDES ${OP_BASE_DIR} ${OP_REGISTER_DIR} ${OP_HOST_DIR} ${OP_KERNEL_DIR})
     set(_ALL_OPERATOR_INCLUDES "${_ALL_OPERATOR_INCLUDES}" PARENT_SCOPE)
 
-    set(KERNEL_SRC "${OP_KERNEL_DIR}/${OP_NAME}.cpp")
+    set(KERNEL_SRC "${OP_KERNEL_DIR}/${kernel_src_name}.cpp")
     file(GLOB KERNEL_HEADERS
         "${OP_KERNEL_DIR}/*.hpp" "${OP_KERNEL_DIR}/*.h"
         "${OP_HOST_DIR}/*.hpp" "${OP_HOST_DIR}/*.h")
+    file(GLOB COMMON_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/common/*.h")
+    list(APPEND KERNEL_HEADERS ${COMMON_HEADERS})
+    set(OP_EXTRA_INCLUDES "")
+    set(OP_EXTRA_LD_FLAGS "")
+    if(OP_NAME STREQUAL "dual_branch_rms_mx_fp8_kv_scatter")
+        list(APPEND KERNEL_HEADERS
+            "${CMAKE_CURRENT_SOURCE_DIR}/dsa_masked_scatter/register/op_host/dsa_masked_scatter_tiling.h")
+    elseif(OP_NAME STREQUAL "mx_grouped_projection")
+        list(APPEND OP_EXTRA_FLAGS -O3 --cce-auto-sync=off -D__AIC__)
+        set(OP_EXTRA_INCLUDES
+            -I${ASCEND_TOOLKIT_HOME}/compiler/tikcpp/tikcfw/lib
+            -I${ASCEND_TOOLKIT_HOME}/compiler/tikcpp/tikcfw/tiling
+            -I${MK_BLAZE_ROOT}
+            -I${MK_BLAZE_ROOT}/tensor_api/include
+            -I${MK_BLAZE_ROOT}/tensor_api
+            -I${ASCEND_TOOLKIT_HOME}/${ARCH_PREFIX}/asc/include
+            -I${ASCEND_TOOLKIT_HOME}/${ARCH_PREFIX}/asc)
+        set(OP_EXTRA_LD_FLAGS --no-undefined)
+        list(APPEND KERNEL_HEADERS "${MK_BLAZE_ROOT}/blaze/gemm/block/block_mmad_qgmm_mx.h")
+    endif()
+
     set(KERNEL_TMP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/${OP_NAME}/register/${OP_NAME}.tmp.o")
     set(KERNEL_OBJ "${CMAKE_CURRENT_BINARY_DIR}/${OP_NAME}/register/${OP_NAME}.o")
 
@@ -98,9 +151,10 @@ function(mk_add_operator OP_NAME ARCH_KIND)
             OUTPUT ${KERNEL_OBJ}
             COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/${OP_NAME}/register"
             COMMAND ${CCEC} ${MK_CCE_COMMON_FLAGS} ${LIBMEGA_EXTRA_FLAGS}
-                    --cce-aicore-arch=${KERNEL_ARCH} ${MK_CCE_COMMON_INCLUDES}
+                    --cce-aicore-arch=${KERNEL_ARCH} ${OP_EXTRA_FLAGS}
+                    ${MK_CCE_COMMON_INCLUDES} ${OP_EXTRA_INCLUDES}
                     -o ${KERNEL_TMP_OBJ} ${KERNEL_SRC}
-            COMMAND ${ASCEND_LD} -m aicorelinux -Ttext=0 -static -o ${KERNEL_OBJ} ${KERNEL_TMP_OBJ}
+            COMMAND ${ASCEND_LD} -m aicorelinux -Ttext=0 -static ${OP_EXTRA_LD_FLAGS} -o ${KERNEL_OBJ} ${KERNEL_TMP_OBJ}
             DEPENDS ${KERNEL_SRC} ${KERNEL_HEADERS} ${MK_BLADE_ROOT}/runtime/include/pk_kernel.h
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
             COMMENT "Building ${OP_NAME} kernel object"
@@ -120,7 +174,36 @@ endfunction()
 
 # Capture-only AscendC operators (registered via MK_DEFINE_OP in libmk_operators.a).
 mk_add_operator(moe_init_routing vec)
+mk_add_operator(moe_init_routing_sparse vec)
+mk_add_operator(rms_dual_mx_quant vec mx_quant)
+mk_add_operator(clipped_swiglu_mx_quant vec mx_quant)
+mk_add_operator(mhc_pre_proj vec mhc_pre_sinkhorn)
+mk_add_operator(mhc_sinkhorn_rms_norm vec mhc_pre_sinkhorn mhc_sinkhorn -DMK_MHC_MODE=0)
+mk_add_operator(mhc_sinkhorn_dual_mx vec mhc_pre_sinkhorn mhc_sinkhorn -DMK_MHC_MODE=1)
+mk_add_operator(mhc_post_sinkhorn vec mhc_pre_sinkhorn mhc_sinkhorn -DMK_MHC_MODE=2)
+mk_add_operator(split_kv_prepare vec split_kv_attention)
+mk_add_operator(attention_lse_merge vec split_kv_attention)
+mk_add_operator(dual_branch_rms_mx_fp8_kv_scatter vec)
 mk_add_operator(pack_scatter_dsa_c8_kv vec)
+mk_add_operator(dsa_masked_scatter vec)
+mk_add_operator(dsa_kpool_write_fused vec)
+mk_add_operator(pack_scatter_dsa_fp8_rope0 vec dsa_masked_scatter dsa_masked_scatter -DMK_PACK_ROPE0)
+mk_add_operator(kda_conv_recurrent_onorm_direct vec kda_conv_recurrent_onorm)
+
+# Optional CUBE operators depend on CANN ops_transformer built-in blaze headers; probe during configure based on build mode and skip if absent without blocking the build.
+set(MK_BLAZE_ROOT "${ASCEND_TOOLKIT_HOME}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common")
+set(MK_BLAZE_MX_GEMM_HEADER "${MK_BLAZE_ROOT}/blaze/gemm/block/block_mmad_qgmm_mx.h")
+if((BUILD_KERNELS AND EXISTS "${MK_BLAZE_MX_GEMM_HEADER}")
+   OR (NOT BUILD_KERNELS AND EXISTS "${ASCENDC_KERNELS_DIR}/mx_grouped_projection.o"))
+    mk_add_operator(mx_grouped_projection cube)
+else()
+    message(WARNING "Skipping optional CUBE kernel mx_grouped_projection (BUILD_KERNELS=${BUILD_KERNELS})")
+endif()
+
+string(JOIN "\n" _MK_ENABLED_KERNELS_TEXT ${_MK_ENABLED_KERNELS})
+set(_MK_ENABLED_KERNELS_FILE "${CMAKE_CURRENT_BINARY_DIR}/enabled_kernels.txt")
+file(WRITE "${_MK_ENABLED_KERNELS_FILE}" "${_MK_ENABLED_KERNELS_TEXT}\n")
+install(FILES "${_MK_ENABLED_KERNELS_FILE}" DESTINATION "${ASCENDC_RUNTIME_DIR}")
 
 target_include_directories(mk_operators
     PUBLIC

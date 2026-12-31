@@ -14,6 +14,15 @@ _ALL_GATHER = "_c10d_functional::all_gather_into_tensor"
 _WAIT = "_c10d_functional::wait_tensor"
 
 
+def supports_fixed_vector_lanes():
+    """Probe Blade's bundle contract without compiling a kernel or exporting IPC memory."""
+    try:
+        from bladert.graph.capture.kernel import KernelBundle
+    except ImportError:
+        return False
+    return hasattr(KernelBundle, "native_fixed_vector_lanes")
+
+
 def _bind_args(function, args, kwargs):
     values = {arg.name: value for arg, value in zip(function._schema.arguments, args)}
     values.update(kwargs)
@@ -36,7 +45,7 @@ def _resolve_provider(tensor, group_name):
     return group, provider
 
 
-def _emit_collective_node(capture, label: str, device, group, provider, kernel: CollectiveKernel):
+def _emit_collective_node(capture, label: str, device, group, provider, kernel: CollectiveKernel, *, return_all: bool = False):
     outputs = [torch.empty(shape, dtype=dtype, device=device) for _, shape, dtype in kernel.outputs]
     plan = {
         "version": 1,
@@ -57,11 +66,14 @@ def _emit_collective_node(capture, label: str, device, group, provider, kernel: 
             workspace_sizes=kernel.workspace,
             native_resources=kernel.resources,
             sync_all=kernel.sync_all,
+            **({"fixed_vector_lanes": True} if kernel.fixed_vector_lanes else {}),
         ),
     })
+    if kernel.fixed_vector_lanes and not getattr(bundle, "native_fixed_vector_lanes", False):
+        raise UnsupportedNativeCapture("P2P fixed Vector lanes require a matching Blade runtime")
     node = OpNode.from_capture(label, kernel.inputs, outputs, bundle)
     capture.record_collective(node, group, kernel.domain, provider, kernel.service)
-    return outputs[0]
+    return tuple(outputs) if return_all else outputs[0]
 
 
 class _CollectiveOp:
@@ -114,6 +126,39 @@ def _check_all_gather(tensor, group, values):
 
     if values["group_size"] != dist.get_world_size(group) or tensor.ndim == 0:
         raise UnsupportedNativeCapture("Native AllGather requires a matching group and a non-scalar tensor")
+
+
+def record_p2p_top1(group, provider, kernel, capture, scores, ids):
+    """Record a group-agreed single-core P2P top-1 selection op; ranks must not diverge to another collective path."""
+    device = kernel.inputs[0].device
+    shape = kernel.outputs[0][1]
+    if (capture is None or scores.shape != shape or ids.shape != shape
+            or scores.dtype != torch.bfloat16 or ids.dtype != torch.int64
+            or scores.device != device or ids.device != device
+            or not scores.is_contiguous() or not ids.is_contiguous()):
+        raise UnsupportedNativeCapture("Draft P2P Top1 input contract changed")
+    bound = kernel._replace(inputs=[kernel.inputs[0], scores, ids])
+    return _emit_collective_node(capture, "P2PTop1AllGatherSelect", device, group, provider, bound)
+
+
+def try_record_all_reduce_mhc_post(
+    capture, source, residual, h_res, h_post, group_name: str, *, row_align=False, next_phi=None,
+):
+    """Record fused P2P AllReduce + MhcPost (+ optional Pre4 partials) if active P2P supports it, else None."""
+    if capture is None or group_name is None or source.device.type != "npu":
+        return None
+    try:
+        group, provider = _resolve_provider(source, group_name)
+        if provider is None:
+            return None
+        kernel = provider.prepare_all_reduce_mhc_post(
+            source, residual, h_res, h_post, group, row_align=row_align, next_phi=next_phi,
+        )
+        multi = len(kernel.outputs) > 1
+        label = "AllReduceMhcPostPre4" if multi else "AllReduceMhcPost"
+        return _emit_collective_node(capture, label, source.device, group, provider, kernel, return_all=multi)
+    except (NotImplementedError, UnsupportedNativeCapture):
+        return None
 
 
 HcclAllReduce = register(

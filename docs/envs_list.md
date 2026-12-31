@@ -29,6 +29,10 @@ Runtime and build environment variables read or enforced by `sgl-npu-mega`.
 | `MK_CACHE_DIR` | `${XDG_CACHE_HOME:-~/.cache}/megakernel` | `bladert` | Persistent native sub-function compilation cache root. |
 | `MK_DISABLE_MEMORY_REUSE` | Unset | `bladert` | Set to `1` to disable intra-graph/workspace memory reuse. |
 | `MK_LOG_PATH` | Unset | `bladert` | Host C++ runtime `PK_ERR` log path (split per PID). |
+| `ARCH_PREFIX` | `aarch64-linux` on ARM64, otherwise `x86_64-linux` | `paths.py` / `operators/collectives/build.py` | Select the host architecture directory for CANN include paths during JIT compilation. |
+| `ASCEND_HOME_PATH` | Unset | `paths.py` / `operators/native/toolkit.py` / `operators/collectives/provider.py` | CANN root for capability checks and collective JIT builds. Takes precedence over `ASCEND_TOOLKIT_HOME`. |
+| `ASCEND_TOOLKIT_HOME` | Unset | `paths.py` / `operators/native/toolkit.py` / `operators/collectives/provider.py` | Fallback CANN root when `ASCEND_HOME_PATH` is unset or empty. |
+| `LD_PRELOAD` | Unset | `paths.py` / `operators/collectives/build.py` | JIT builds remove `libmk_capture.so` and `libmega.so` from the compiler subprocess environment to keep capture libraries out of the device compiler. |
 
 ## 3. Troubleshooting and audit (off by default)
 
@@ -45,9 +49,9 @@ Do not enable these switches during latency benchmarks or production serving:
 
 | Script | Variables |
 | --- | --- |
-| `scripts/build.sh` | `PYTHON`, `JOBS`, `ENABLE_PRE_DISPATCH`, `ENABLE_PLATFORM_A5` |
-| `scripts/set_env.sh` | `CANN_DIR`, `ASCEND_TOOLKIT_HOME`, `SG`, `ARCH_PREFIX`, `PYTHONPATH`, `SCHEDULING_MODE` |
-| `scripts/launch.sh` | `MODEL` (required), `STEPS`, `MEM`, `CONTEXT_LENGTH`, `HOST`, `PORT`, `PYTHON`, `MAX_RUNNING_REQUESTS`, `CUDA_GRAPH_BS` |
+| `scripts/build.sh` | `PYTHON`, `JOBS`, `ENABLE_PRE_DISPATCH` |
+| `scripts/set_env.sh` | `CANN_DIR`, `ASCEND_TOOLKIT_HOME`, `ASCEND_HOME_PATH`, `SG`, `ARCH_PREFIX`, `PYTHONPATH`, `SCHEDULING_MODE` |
+| `scripts/launch.sh` | `MODEL` (required), `MODEL_PROFILE`, `KV_CACHE_DTYPE`, `STEPS`, `MEM`, `CONTEXT_LENGTH`, `HOST`, `PORT`, `PYTHON`, `MAX_RUNNING_REQUESTS`, `CUDA_GRAPH_BS`, `ENABLE_RADIX_CACHE`, `SGLANG_OPT_FUSE_MHC_POST_PRE`, `SGLANG_OPT_USE_TILELANG_MHC_PRE`, `SGLANG_OPT_USE_TILELANG_MHC_POST` |
 | `tests/operators` / `tests/e2e` | `DEVICE_ID`, `MODEL`, `SGLANG_NPU_MEGA_HOST_CONTRACT` |
 
 Boolean switches in `sgl-npu-mega` are parsed uniformly via `sgl_npu_mega.integration.env.env_flag` (`1/true/yes/y/on` and `0/false/no/n/off`; empty values count as unset). Integer switches use `env_int`, and enum switches (`SGLANG_NPU_MK_TP_VOTE`) use `env_choice`.

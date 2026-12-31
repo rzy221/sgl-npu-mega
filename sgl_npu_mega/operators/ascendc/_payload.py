@@ -34,3 +34,30 @@ def _load():
 
 
 ASCENDC_OPS = _load()
+
+
+_WARNED_MISSING: set[tuple[str, ...]] = set()
+
+
+def has_kernels(*names):
+    """Check that the registered payload library and all required kernel objects are present."""
+    if ASCENDC_OPS is None:
+        return False
+    from sgl_npu_mega.paths import resolve_operator_home
+
+    kernels = resolve_operator_home() / "kernels"
+    return all((kernels / f"{name}.o").is_file() for name in names)
+
+
+def has_kernels_or_warn(*names, message: str | None = None) -> bool:
+    """Return whether required kernel objects exist, emitting a one-time warning when missing."""
+    if has_kernels(*names):
+        return True
+    key = tuple(names)
+    if key not in _WARNED_MISSING:
+        _WARNED_MISSING.add(key)
+        if message:
+            logger.warning("%s", message)
+        else:
+            logger.warning("[sgl_npu_mega] %s payload missing, falling back", ", ".join(key))
+    return False

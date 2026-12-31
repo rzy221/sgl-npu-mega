@@ -59,6 +59,16 @@ class CaptureBackendTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+        def _local_admit(_mode, ready, err=None, *, fatal=False):
+            del fatal
+            if err is not None:
+                raise err
+            return bool(ready)
+
+        p_admit = patch.object(graph, "admit_replay", side_effect=_local_admit)
+        p_admit.start()
+        self.addCleanup(p_admit.stop)
+
     def _set_target_runner(self, backend):
         stock = Mock(return_value="native forward")
         backend._decode_runner = NS(model_runner=NS(model=NS(forward=stock)), bs=1)
@@ -402,7 +412,7 @@ class CaptureBackendTests(unittest.TestCase):
             batch.seq_lens_cpu = [2041]
             self.assertEqual(backend.replay(key, batch).next_token_logits.sum().item(), 16)
             batch.seq_lens_cpu = [2039]
-            with patch.object(graph, "all_admit", return_value=False), patch.object(backend, "_capture_unit", return_value=None):
+            with patch.object(graph, "admit_replay", return_value=False), patch.object(backend, "_capture_unit", return_value=None):
                 backend._capture_session(key, batch, short=True)
             self.assertNotIn(key, backend._short_sessions)
             backend.replay(key, batch)
